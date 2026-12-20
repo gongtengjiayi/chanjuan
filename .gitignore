@@ -1,0 +1,8 @@
+target/
+server-data/
+/music/
+*.log
+logs/
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<configuration>
+  <!--
+    日志编码统一在这里控制，避免 Windows 中文控制台出现乱码：
+    - 控制台默认 UTF-8（配合 run.bat 的 chcp 65001、Windows Terminal / Git Bash / IDE 的 UTF-8 终端）
+    - 老式中文 cmd（代码页 936）启动时设 CHANYUAN_CONSOLE_CHARSET=GBK 即可
+    - 文件日志固定 UTF-8，随时可用编辑器正常查看中文
+  -->
+  <property name="CONSOLE_CHARSET" value="${CHANYUAN_CONSOLE_CHARSET:-UTF-8}"/>
+  <property name="LOG_DIR" value="${CHANYUAN_LOG_DIR:-logs}"/>
+  <property name="PATTERN"
+            value="%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX}  %5level ${PID:- } --- [%15.15t] %-40.40logger{39} : %msg%n"/>
+
+  <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder>
+      <charset>${CONSOLE_CHARSET}</charset>
+      <pattern>${PATTERN}</pattern>
+    </encoder>
+  </appender>
+
+  <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
+    <file>${LOG_DIR}/chanyuan.log</file>
+    <encoder>
+      <charset>UTF-8</charset>
+      <pattern>${PATTERN}</pattern>
+    </encoder>
+    <rollingPolicy class="ch.qos.logback.core.rolling.SizeAndTimeBasedRollingPolicy">
+      <fileNamePattern>${LOG_DIR}/chanyuan.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
+      <maxFileSize>10MB</maxFileSize>
+      <maxHistory>7</maxHistory>
+      <totalSizeCap>100MB</totalSizeCap>
+    </rollingPolicy>
+  </appender>
+
+  <!-- logging.level.*（application.yml）仍由 Spring Boot 在此配置之上生效 -->
+  <root level="INFO">
+    <appender-ref ref="CONSOLE"/>
+    <appender-ref ref="FILE"/>
+  </root>
+</configuration>

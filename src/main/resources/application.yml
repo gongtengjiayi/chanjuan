@@ -1,0 +1,46 @@
+server:
+  # 默认 8080；命令行参数 --server.port=8090 优先级最高，其次环境变量 CHANYUAN_PORT
+  port: ${CHANYUAN_PORT:8080}
+  # 0.0.0.0 让同一局域网内的手机 / 电脑都能访问；只在本机用可改成 127.0.0.1
+  address: ${CHANYUAN_ADDRESS:0.0.0.0}
+  compression:
+    enabled: true
+    mime-types: text/html,text/css,application/javascript,application/json,image/svg+xml
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+spring:
+  application:
+    name: chanyuan
+  jackson:
+    time-zone: Asia/Shanghai
+    deserialization:
+      fail-on-unknown-properties: false
+  web:
+    resources:
+      cache:
+        cachecontrol:
+          no-cache: true
+  servlet:
+    multipart:
+      max-file-size: 1MB
+
+chanyuan:
+  # 曲库根目录：每一个子文件夹 = 一个房间 = 一张歌单
+  music-root: ${CHANYUAN_MUSIC_ROOT:./music}
+  # 聊天记录等运行数据
+  data-dir: ${CHANYUAN_DATA_DIR:./server-data}
+  # 房间菜单口令（主界面输入这个房间号时显示房间列表）
+  secret-code: ${CHANYUAN_SECRET_CODE:0924}
+  # 每个房间保留的聊天历史条数
+  chat-history-limit: 200
+  # 自动扫描曲库文件夹的间隔（毫秒），新增/删除文件夹或歌曲后会自动生效
+  scan-interval-ms: ${CHANYUAN_SCAN_INTERVAL_MS:30000}
+
+logging:
+  level:
+    root: INFO
+    com.chanyuan: INFO
+    org.springframework.web.socket: WARN
