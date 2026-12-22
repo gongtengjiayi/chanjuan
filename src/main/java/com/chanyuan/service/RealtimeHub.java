@@ -36,6 +36,9 @@ public class RealtimeHub {
     private final Map<String, String> sessionRoom = new ConcurrentHashMap<>();
     private final Map<String, String> sessionName = new ConcurrentHashMap<>();
     private final Set<String> chatLoaded = ConcurrentHashMap.newKeySet();
+    /** sessionId -> 上传令牌：只有真正进入房间的会话才能上传歌曲 */
+    private final Map<String, String> uploadTokens = new ConcurrentHashMap<>();
+    private long lastLibraryVersion = -1;
 
     public RealtimeHub(MusicLibrary library, ChatStore chatStore, AppProperties props, ObjectMapper mapper) {
         this.library = library;
@@ -92,11 +95,14 @@ public class RealtimeHub {
         // 存稳定的文件夹名，房间号被听众修改后已有会话不受影响
         sessionRoom.put(session.getId(), room.getKey());
         sessionName.put(session.getId(), name);
+        String token = UUID.randomUUID().toString().replace("-", "");
+        uploadTokens.put(session.getId(), token);
 
         Map<String, Object> joined = new LinkedHashMap<>();
         joined.put("type", "joined");
         joined.put("serverTime", System.currentTimeMillis());
         joined.put("you", Map.of("id", session.getId(), "name", name));
+        joined.put("uploadToken", token);
         joined.put("state", room.snapshot(System.currentTimeMillis()));
         List<Song> songs = room.songsCopy();
         List<ChatMessage> history = room.chatCopy();
@@ -116,6 +122,7 @@ public class RealtimeHub {
     private void leave(WebSocketSession session) {
         String key = sessionRoom.remove(session.getId());
         String name = sessionName.remove(session.getId());
+        uploadTokens.remove(session.getId());
         if (key == null) return;
         Room room = library.byKey(key);
         if (room == null) return;
@@ -240,6 +247,14 @@ public class RealtimeHub {
     @Scheduled(fixedDelay = 400)
     public void tick() {
         long now = System.currentTimeMillis();
+        // 曲库发生变化（网页上传、定时扫描到新歌）时，把最新歌单推给房间里的所有人
+        long v = library.version();
+        if (v != lastLibraryVersion) {
+            lastLibraryVersion = v;
+            for (Room room : library.rooms()) {
+                if (room.hasUsers()) broadcastSongs(room);
+            }
+        }
         for (Room room : library.rooms()) {
             if (room.isFrozen() || !room.hasUsers()) continue;
             boolean changed;
@@ -256,6 +271,28 @@ public class RealtimeHub {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("type", "state");
         out.put("serverTime", System.currentTimeMillis());
+        out.put("state", room.snapshot(System.currentTimeMillis()));
+        broadcast(room, out);
+    }
+
+    /** 供上传服务使用：凭令牌找到「该听众当前所在的房间」，否则返回 null */
+    public Room roomForUpload(String token) {
+        if (token == null || token.isEmpty()) return null;
+        for (Map.Entry<String, String> e : uploadTokens.entrySet()) {
+            if (!e.getValue().equals(token)) continue;
+            WebSocketSession s = sessions.get(e.getKey());
+            String key = sessionRoom.get(e.getKey());
+            if (s != null && s.isOpen() && key != null) return library.byKey(key);
+        }
+        return null;
+    }
+
+    /** 歌单更新后广播给房间内所有人（附带最新播放状态） */
+    public void broadcastSongs(Room room) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("type", "songs");
+        out.put("serverTime", System.currentTimeMillis());
+        out.put("songs", room.songsCopy());
         out.put("state", room.snapshot(System.currentTimeMillis()));
         broadcast(room, out);
     }

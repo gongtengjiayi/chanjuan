@@ -47,6 +47,15 @@ public class MusicLibrary {
     private volatile Map<String, Song> allSongs = new LinkedHashMap<>();
     private volatile Set<String> activeKeys = new HashSet<>();
     private String lastSignature = null;
+    /** 曲库版本号：任何一次真实重扫都会 +1，用于通知在线客户端刷新歌单 */
+    private volatile long version = 0;
+
+    public long version() { return version; }
+
+    /** 上传时复用的音频扩展名白名单 */
+    public static boolean isAudioFileName(String fileName) {
+        return AUDIO_EXT.contains(extOf(fileName));
+    }
 
     public MusicLibrary(AppProperties props, RoomCodeRegistry registry) {
         this.props = props;
@@ -128,6 +137,7 @@ public class MusicLibrary {
             if (r != null) codeIndex.put(r.getCode(), key);
         }
         allSongs = songs;
+        version++;
         log.info("曲库已扫描：{} 个房间，{} 首歌曲，扫描间隔 {} ms（根目录 {}）",
                 keys.size(), songs.size(), props.getScanIntervalMs(), root);
         return activeRooms();
@@ -264,6 +274,7 @@ public class MusicLibrary {
             m.put("code", r.getCode());
             m.put("name", r.getName());
             m.put("count", r.songsCopy().size());
+            m.put("listeners", r.userCount());   // 实时在线人数，供 0924 房间菜单显示
             out.add(m);
         }
         return out;

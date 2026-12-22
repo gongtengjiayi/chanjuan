@@ -15,10 +15,18 @@ const S = {
   listTab: 'songs', query: '', tab: 'player', lastQueueKey: '',
   draggingId: null, seeking: false, gestureBound: false,
   lastChatSong: null, unread: 0,
-  volume: 0.8, muted: false   // 本地音量与静音，只影响当前浏览器
+  volume: 0.8, muted: false,  // 本地音量与静音，只影响当前浏览器
+  uploadToken: '', uploading: false, uploadMaxMb: 500, uploadMaxZipMb: 10240,
+  menuTimer: null, menuKey: '',
+  roomNameTimer: null, roomNameSeq: 0
 };
 
 /* ------------------------------------------------------------ 工具 */
+/** 配置里上限仍以 MB 为单位，界面上整 GB 时显示成 10GB 更好读 */
+function fmtMb(mb) {
+  const n = Number(mb) || 0;
+  return n > 0 && n % 1024 === 0 ? (n / 1024) + 'GB' : n + 'MB';
+}
 function fmtTime(ms) {
   const t = Math.max(0, Math.floor((ms || 0) / 1000));
   const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = t % 60;
@@ -80,6 +88,7 @@ function handle(m) {
     case 'joined': {
       S.joined = true;
       S.you = m.you.name;
+      S.uploadToken = m.uploadToken || '';
       S.songs = m.songs || [];
       S.byId = {};
       S.songs.forEach(s => S.byId[s.id] = s);
@@ -91,10 +100,21 @@ function handle(m) {
       renderChatAll();
       renderSongs();
       $('entryHint').textContent = '';
+      if (m.state) rememberRoom(m.state.code, m.state.name);
       toast('已加入「' + m.state.name + '」');
       break;
     }
     case 'state': applyState(m.state, m.serverTime); break;
+    case 'songs': {   // 有人上传歌曲或定时扫描到新歌：全房间同步最新歌单
+      S.songs = m.songs || [];
+      S.byId = {};
+      S.songs.forEach(s => S.byId[s.id] = s);
+      S.lastQueueKey = '';
+      if (m.state) applyState(m.state, m.serverTime);
+      renderSongs();
+      if (m.state) $('uploadRoomName').textContent = m.state.name;
+      break;
+    }
     case 'chat':
       S.chat.push(m.message);
       appendChat(m.message, true);
@@ -127,8 +147,10 @@ function expectedPosition() {
 function applyState(st, serverTime) {
   if (!st) return;
   const queueChanged = st.queue && st.queue.join(',') !== S.lastQueueKey;
+  const oldCode = S.state ? S.state.code : null;
   S.state = st;
   S.code = st.code;   // 房间号可能被听众修改，重连时要用最新的号
+  if (oldCode && oldCode !== st.code) renameHistoryCode(oldCode, st.code, st.name);
   S.stateServerTime = serverTime || Date.now();
   const target = expectedPosition();
 
@@ -367,43 +389,227 @@ function showEntry() {
   $('roomView').classList.add('hidden');
   $('entry').classList.remove('hidden');
   $('editCodePanel').classList.add('hidden');
+  onRoomInput();   // 回到主界面时重新提示当前房间号对应的房间名
 }
 
-/* ------------------------------------------------------------ 主界面 / 0924 菜单 */
+/* ------------------------------------------------------------ 主界面 / 0924 菜单（实时在线人数） */
+function stopMenuTimer() {
+  if (S.menuTimer) { clearInterval(S.menuTimer); S.menuTimer = null; }
+}
+async function fetchRooms() {
+  const r = await fetch('api/rooms?key=' + encodeURIComponent(S.secret));
+  if (!r.ok) throw new Error('房间菜单口令无效');
+  const d = await r.json();
+  return d.rooms || [];
+}
+function menuKeyOf(list) { return list.map(x => x.name + '#' + x.code).join('|'); }
+function onlineText(n) { return (Number(n) || 0) + ' 人在听'; }
+
+function renderRoomList(list) {
+  const box = $('roomList');
+  box.innerHTML = '';
+  if (!list.length) {
+    box.innerHTML = '<div class="room-empty">曲库里还没有房间，请先在 music 目录下建文件夹并放入音乐。</div>';
+    $('menuOnlineTotal').textContent = '0';
+    return;
+  }
+  list.forEach(room => {
+    const b = document.createElement('button');
+    b.className = 'room-item';
+    b.innerHTML =
+      `<span class="r-code">${esc(room.code)}</span><span class="r-name">${esc(room.name)}</span>` +
+      `<span class="r-meta"><span class="r-online${room.listeners ? '' : ' empty'}" data-live="${esc(room.code)}">${onlineText(room.listeners)}</span>` +
+      `<span class="r-count" data-count="${esc(room.code)}">${room.count} 首</span></span>`;
+    b.onclick = () => { $('roomInput').value = room.code; onRoomInput(); toast('已选择房间「' + room.name + '」'); };
+    box.appendChild(b);
+  });
+  updateMenuLive(list);
+}
+
+/** 只更新人数数字，不重建 DOM，避免轮询时闪烁或打断点击 */
+function updateMenuLive(list) {
+  const map = {};
+  let total = 0;
+  list.forEach(room => {
+    map[String(room.code)] = room;
+    total += Number(room.listeners) || 0;
+  });
+  $('roomList').querySelectorAll('.r-online').forEach(el => {
+    const room = map[el.dataset.live];
+    if (!room) return;
+    el.textContent = onlineText(room.listeners);
+    el.classList.toggle('empty', !room.listeners);
+  });
+  $('roomList').querySelectorAll('.r-count').forEach(el => {
+    const room = map[el.dataset.count];
+    if (room) el.textContent = room.count + ' 首';
+  });
+  $('menuOnlineTotal').textContent = total;
+}
+
+async function refreshMenuListeners() {
+  if ($('secretPanel').classList.contains('hidden')) { stopMenuTimer(); return; }
+  try {
+    const list = await fetchRooms();
+    const key = menuKeyOf(list);
+    if (key !== S.menuKey) { S.menuKey = key; renderRoomList(list); }
+    else updateMenuLive(list);
+  } catch (e) { /* 网络抖动时保留上一次的人数 */ }
+}
+
 async function showSecretPanel() {
   const panel = $('secretPanel');
   panel.classList.remove('hidden');
   $('joinBtn').disabled = true;
   $('joinBtn').textContent = '请从菜单中选择房间';
-  $('entryHint').textContent = '房间菜单已打开，点击任一行即可填入房间号';
+  $('entryHint').textContent = '房间菜单已打开，点击任一行即可填入房间号；人数会实时刷新';
   $('roomList').innerHTML = '<div class="room-empty">正在读取房间列表…</div>';
+  stopMenuTimer();
   try {
-    const r = await fetch('api/rooms?key=' + encodeURIComponent(S.secret));
-    const d = await r.json();
-    const list = $('roomList');
-    list.innerHTML = '';
-    if (!d.rooms || !d.rooms.length) {
-      list.innerHTML = '<div class="room-empty">曲库里还没有房间，请先在 music 目录下建文件夹并放入音乐。</div>';
-      return;
-    }
-    d.rooms.forEach(room => {
-      const b = document.createElement('button');
-      b.className = 'room-item';
-      b.innerHTML = `<span class="r-code">${esc(room.code)}</span><span class="r-name">${esc(room.name)}</span><span class="r-count">${room.count} 首</span>`;
-      b.onclick = () => { $('roomInput').value = room.code; onRoomInput(); toast('已选择房间「' + room.name + '」'); };
-      list.appendChild(b);
-    });
+    const list = await fetchRooms();
+    S.menuKey = menuKeyOf(list);
+    renderRoomList(list);
+    S.menuTimer = setInterval(refreshMenuListeners, 2000);
   } catch (e) {
     $('roomList').innerHTML = '<div class="room-empty">读取房间列表失败，请确认服务已启动。</div>';
   }
 }
 function onRoomInput() {
   const v = $('roomInput').value.trim();
-  if (v === S.secret) { showSecretPanel(); return; }
+  // 记住最近输入的房间号（0924 是菜单口令，不算房间号；清空输入则一并清掉）
+  if (v && v !== S.secret) {
+    try { localStorage.setItem(LAST_ROOM_KEY, v); } catch (e) { /* 隐私模式下忽略 */ }
+  } else if (!v) {
+    try { localStorage.removeItem(LAST_ROOM_KEY); } catch (e) { /* 隐私模式下忽略 */ }
+  }
+  if (v === S.secret) { clearRoomNameHint(); showSecretPanel(); return; }
   $('secretPanel').classList.add('hidden');
+  stopMenuTimer();
+  S.menuKey = '';
   $('joinBtn').disabled = false;
   $('joinBtn').textContent = '进入房间';
   $('entryHint').textContent = '';
+  updateRoomNameHint(v);
+}
+
+/* ------------------------------------------------------------ 本机记住：最近输入的房间号 / 加入过的房间
+   名称、最近输入的房间号、加入过的房间号历史都只存在当前浏览器的 localStorage，
+   不上传服务器，也不影响房间里其他人。 */
+const LAST_ROOM_KEY = 'chanyuan-last-room';
+const HISTORY_KEY = 'chanyuan-room-history';
+const HISTORY_MAX = 8;
+
+function fmtShortTime(t) {
+  const d = t ? new Date(t) : null;
+  if (!d || isNaN(d.getTime())) return '';
+  const diff = Date.now() - t;
+  if (diff < 60000) return '刚刚';
+  if (diff < 3600000) return Math.floor(diff / 60000) + ' 分钟前';
+  if (diff < 86400000) return Math.floor(diff / 3600000) + ' 小时前';
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+/** 容错读取：旧数据、非数组、坏 JSON 都不会让页面报错 */
+function readHistory() {
+  try {
+    const v = JSON.parse(localStorage.getItem(HISTORY_KEY) || '[]');
+    if (!Array.isArray(v)) return [];
+    return v.filter(x => x && /^\d{1,12}$/.test(String(x.code)) && String(x.code) !== S.secret)
+      .map(x => ({ code: String(x.code), name: String(x.name || ''), at: Number(x.at) || 0 }))
+      .slice(0, HISTORY_MAX);
+  } catch (e) { return []; }
+}
+function writeHistory(list) {
+  try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch (e) { /* 隐私模式下忽略 */ }
+}
+/** 真正加入房间成功后才记入历史；同一个房间号只保留最新一条 */
+function rememberRoom(code, name) {
+  const c = String(code == null ? '' : code).trim();
+  if (!/^\d{1,12}$/.test(c) || c === S.secret) return;
+  const list = readHistory().filter(x => x.code !== c);
+  list.unshift({ code: c, name: String(name || ''), at: Date.now() });
+  writeHistory(list.slice(0, HISTORY_MAX));
+  renderRoomHistory();
+}
+/** 房间号被听众修改时，把历史里的旧号改成新号，避免留下失效记录 */
+function renameHistoryCode(oldCode, newCode, name) {
+  const list = readHistory();
+  let changed = false;
+  const next = [];
+  list.forEach(x => {
+    if (x.code === oldCode) {
+      changed = true;
+      if (/^\d{1,12}$/.test(String(newCode)) && String(newCode) !== S.secret)
+        next.push({ code: String(newCode), name: String(name || x.name), at: x.at });
+    } else if (x.code !== String(newCode)) next.push(x);
+  });
+  if (changed) { writeHistory(next.slice(0, HISTORY_MAX)); renderRoomHistory(); }
+}
+function renderRoomHistory() {
+  const panel = $('roomHistoryPanel'), box = $('roomHistoryList');
+  const list = readHistory();
+  box.innerHTML = '';
+  if (!list.length) { panel.classList.add('hidden'); return; }
+  panel.classList.remove('hidden');
+  list.forEach(item => {
+    const row = document.createElement('div');
+    row.className = 'history-item';
+    const pick = document.createElement('button');
+    pick.type = 'button';
+    pick.className = 'history-pick';
+    pick.title = '填入房间号 ' + item.code;
+    pick.innerHTML = `<span class="h-code">${esc(item.code)}</span>` +
+      `<span class="h-name">${esc(item.name || '（房间名未知）')}</span>` +
+      `<span class="h-time">${esc(fmtShortTime(item.at))}</span>`;
+    pick.onclick = () => {
+      $('roomInput').value = item.code;
+      onRoomInput();
+      $('roomInput').focus();
+      toast('已填入房间号 ' + item.code);
+    };
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'history-del';
+    del.textContent = '×';
+    del.title = '从历史记录中移除 ' + item.code;
+    del.onclick = () => {
+      writeHistory(readHistory().filter(x => x.code !== item.code));
+      renderRoomHistory();
+    };
+    row.append(pick, del);
+    box.appendChild(row);
+  });
+}
+
+/* ------------------------------------------------------------ 主界面：房间号 → 房间名
+   输入已存在的房间号时，主界面提示对应的房间名；防抖 + 序号避免旧请求覆盖新输入。 */
+function clearRoomNameHint() {
+  const el = $('roomNameHint');
+  el.classList.add('hidden');
+  el.classList.remove('not-found');
+  el.innerHTML = '';
+}
+function updateRoomNameHint(code) {
+  clearTimeout(S.roomNameTimer);
+  const seq = ++S.roomNameSeq;
+  const v = (code || '').trim();
+  if (!v || v === S.secret) { clearRoomNameHint(); return; }
+  S.roomNameTimer = setTimeout(async () => {
+    try {
+      const d = await (await fetch('api/room-name?code=' + encodeURIComponent(v))).json();
+      if (seq !== S.roomNameSeq) return;   // 输入已经变过，丢弃过期结果
+      const el = $('roomNameHint');
+      if (d.exists) {
+        el.classList.remove('hidden', 'not-found');
+        el.innerHTML = `<span class="rn-tag">房间名</span>` +
+          `<span class="rn-name">${esc(d.name)}</span>` +
+          `<span class="rn-extra">${Number(d.count) || 0} 首 · ${Number(d.listeners) || 0} 人在听</span>`;
+      } else if (/^\d{3,12}$/.test(v)) {
+        el.classList.remove('hidden');
+        el.classList.add('not-found');
+        el.innerHTML = `<span class="rn-tag">房间名</span><span class="rn-extra">没有找到这个房间号</span>`;
+      } else clearRoomNameHint();
+    } catch (e) { /* 网络抖动时保持不提示，不打扰输入 */ }
+  }, 220);
 }
 
 /* ------------------------------------------------------------ 本地静音 / 音量
@@ -426,9 +632,97 @@ function applyAudioPrefs(notify) {
 }
 function toggleMute() { S.muted = !S.muted; applyAudioPrefs(true); }
 
+/* ------------------------------------------------------------ 房间内上传（多首歌曲 / ZIP 压缩包）
+   上传令牌是进入房间时服务端下发的，因此只有房间里的听众能传，且只能传到自己所在的房间。
+   服务端接收后立即重扫曲库并广播新歌单，房间里的其他人无需刷新即可看到。 */
+const UPLOAD_EXT = /\.(mp3|wav|flac|m4a|aac|ogg|oga|opus|webm|wma)$/i;
+
+function doUpload(fileList) {
+  if (S.uploading) { toast('正在上传，请稍候'); return; }
+  if (!S.uploadToken) { $('uploadHint').textContent = '尚未加入房间，无法上传歌曲'; return; }
+  const all = Array.from(fileList || []);
+  if (!all.length) return;
+  const picked = all.filter(f => UPLOAD_EXT.test(f.name));
+  const ignored = all.length - picked.length;
+  if (!picked.length) { $('uploadHint').textContent = '所选文件不是支持的音频格式'; return; }
+
+  const fd = new FormData();
+  fd.append('token', S.uploadToken);
+  fd.append('code', S.code);
+  picked.forEach(f => fd.append('files', f, f.name));
+  postUpload(fd, `正在上传 ${picked.length} 首歌曲…` +
+      (ignored ? `（已忽略 ${ignored} 个非音频文件）` : ''), 'api/upload');
+}
+
+function doUploadZip(file) {
+  if (S.uploading) { toast('正在上传，请稍候'); return; }
+  if (!S.uploadToken) { $('uploadHint').textContent = '尚未加入房间，无法上传歌曲'; return; }
+  if (!file) return;
+  if (!/\.zip$/i.test(file.name)) { $('uploadHint').textContent = '请选择 .zip 压缩包'; return; }
+  if (file.size > S.uploadMaxZipMb * 1024 * 1024) {
+    $('uploadHint').textContent = `压缩包超过 ${fmtMb(S.uploadMaxZipMb)} 上限`; return;
+  }
+  const fd = new FormData();
+  fd.append('token', S.uploadToken);
+  fd.append('code', S.code);
+  fd.append('zip', file, file.name);
+  postUpload(fd, `正在上传压缩包「${file.name}」，服务器会自动解压…`, 'api/upload/zip');
+}
+
+/** 两种上传共用的 XHR：进度条、逐项结果与提示 */
+function postUpload(fd, label, endpoint) {
+  S.uploading = true;
+  $('uploadPick').disabled = true;
+  $('uploadZipPick').disabled = true;
+  $('uploadProgress').classList.remove('hidden');
+  $('upBarFill').style.width = '0%';
+  $('upBarText').textContent = '0%';
+  $('uploadHint').textContent = label;
+
+  const finish = (hint, good) => {
+    S.uploading = false;
+    $('uploadPick').disabled = false;
+    $('uploadZipPick').disabled = false;
+    $('upBarFill').style.width = good ? '100%' : '0%';
+    $('upBarText').textContent = good ? '完成' : '失败';
+    $('uploadHint').textContent = hint;
+  };
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', endpoint);
+  xhr.upload.onprogress = e => {
+    if (!e.lengthComputable) return;
+    const p = Math.round(e.loaded / e.total * 100);
+    $('upBarFill').style.width = p + '%';
+    $('upBarText').textContent = p + '%';
+  };
+  xhr.onload = () => {
+    let d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (e) { /* 非 JSON 响应 */ }
+    if (d.error) { finish(d.error, false); toast(d.error); return; }
+    const added = (d.added || []).length;
+    let skipped = Object.entries(d.skipped || {}).map(([n, why]) => n + '：' + why).join('；');
+    if (d.skippedMore) skipped += (skipped ? '；' : '') + `另有 ${d.skippedMore} 项被跳过`;
+    const hint = added
+        ? `成功上传 ${added} 首，歌单已更新` + (skipped ? '；跳过：' + skipped : '')
+        : '没有新歌加入（同名歌曲会被跳过）' + (skipped ? '：' + skipped : '');
+    finish(hint, added > 0);
+    if (added) toast(`已上传 ${added} 首到「${d.room || ''}」，房间里的所有人都能看到`);
+  };
+  xhr.onerror = () => { finish('上传失败，请检查网络、文件大小与服务器磁盘空间；大压缩包上传期间请勿关闭页面', false); toast('上传失败'); };
+  xhr.send(fd);
+}
+
 /* ------------------------------------------------------------ 事件绑定 */
 function bind() {
   $('nameInput').value = localStorage.getItem('chanyuan-name') || '';
+  $('roomInput').value = localStorage.getItem(LAST_ROOM_KEY) || '';
+  renderRoomHistory();
+  onRoomInput();   // 回填后立即提示该房间号对应的房间名
+  $('clearHistory').addEventListener('click', () => {
+    writeHistory([]);
+    renderRoomHistory();
+    toast('已清空房间历史');
+  });
   $('roomInput').addEventListener('input', onRoomInput);
   $('joinBtn').addEventListener('click', () => {
     const name = $('nameInput').value.trim() || '听友';
@@ -448,6 +742,9 @@ function bind() {
     if (S.ws) S.ws.close();
     A.pause(); A.removeAttribute('src'); A.load();
     S.joined = false; S.state = null; S.currentSongId = null; S.chat = []; S.lastQueueKey = '';
+    S.uploadToken = ''; S.uploading = false;
+    $('uploadPanel').classList.add('hidden');
+    $('uploadProgress').classList.add('hidden');
     showEntry();
   });
 
@@ -476,6 +773,29 @@ function bind() {
     S.listTab = b.dataset.listTab;
     renderSongs();
   }));
+  $('uploadBtn').addEventListener('click', () => {
+    const p = $('uploadPanel');
+    p.classList.toggle('hidden');
+    if (p.classList.contains('hidden')) return;
+    setTab('list');
+    $('uploadRoomName').textContent = S.state ? S.state.name : '当前房间';
+    $('uploadPick').title = '单首不超过 ' + fmtMb(S.uploadMaxMb);
+    $('uploadZipPick').title = '压缩包不超过 ' + fmtMb(S.uploadMaxZipMb) + '，服务器自动解压提取音频';
+    $('uploadHint').textContent = '';
+    $('uploadProgress').classList.add('hidden');
+  });
+  $('closeUpload').addEventListener('click', () => $('uploadPanel').classList.add('hidden'));
+  $('uploadPick').addEventListener('click', () => $('uploadFiles').click());
+  $('uploadFiles').addEventListener('change', e => {
+    if (e.target.files && e.target.files.length) doUpload(e.target.files);
+    e.target.value = '';   // 允许再次选择同一批文件
+  });
+  $('uploadZipPick').addEventListener('click', () => $('uploadZipFile').click());
+  $('uploadZipFile').addEventListener('change', e => {
+    if (e.target.files && e.target.files.length) doUploadZip(e.target.files[0]);
+    e.target.value = '';   // 允许再次选择同一个压缩包
+  });
+
   $('searchInput').addEventListener('input', e => { S.query = e.target.value; renderSongs(); });
   $('clearSearch').addEventListener('click', () => { $('searchInput').value = ''; S.query = ''; renderSongs(); $('searchInput').focus(); });
   $('resetOrderBtn').addEventListener('click', () => sendControl({ action: 'resetOrder' }));
@@ -583,6 +903,8 @@ async function init() {
     const r = await fetch('api/health');
     const d = await r.json();
     if (d.secretCode) S.secret = String(d.secretCode);
+    if (d.uploadMaxFileMb) S.uploadMaxMb = Number(d.uploadMaxFileMb);
+    if (d.uploadMaxZipMb) S.uploadMaxZipMb = Number(d.uploadMaxZipMb);
   } catch (e) { /* 使用默认口令 */ }
   bind();
 }

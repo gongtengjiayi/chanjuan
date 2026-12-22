@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { makeZip } from './zip-util.mjs';
 
 const HOST = process.env.CHANYUAN_TEST_HOST || '127.0.0.1:8080';
 const BASE = 'http://' + HOST;
@@ -61,10 +62,24 @@ async function main() {
   ok(index.status === 200 && (await index.text()).includes('婵娟'), '主页可访问');
   const health = await (await fetch(BASE + '/api/health')).json();
   ok(health.secretCode === '0924' && health.rooms >= 1, '健康检查 / 菜单口令');
+  ok(health.uploadMaxZipMb >= 10240 && health.uploadMaxZipEntries >= 20000 &&
+     health.uploadMaxExtractMb >= 20480,
+     '压缩包上限已放开到 10GB / 20000 条目 / 20GB 解压量', JSON.stringify(health));
   const secret = await menu();
   ok(Array.isArray(secret) && secret.length >= 1 &&
      secret.every(r => r.code && r.name), '0924 房间菜单含房间名与房间号');
   ok((await fetch(BASE + '/api/rooms')).status === 404, '不带口令时房间菜单不显示');
+
+  console.log('== 主界面：输入房间号提示对应房间名 ==');
+  const nameOf = async code => (await (await fetch(BASE + '/api/room-name?code=' + encodeURIComponent(code))).json());
+  const known = secret[0];
+  const hintOk = await nameOf(known.code);
+  ok(hintOk.exists === true && hintOk.name === known.name,
+     '输入已存在的房间号可查到对应房间名', JSON.stringify(hintOk));
+  ok(typeof hintOk.count === 'number' && typeof hintOk.listeners === 'number',
+     '房间名提示附带曲目数与在线人数');
+  ok((await nameOf('9999')).exists === false, '不存在的房间号不会误报房间名');
+  ok((await nameOf('0924')).exists === false, '0924 口令不会被当作房间名查询');
 
   if (secret.length < 2) {
     console.log('自检需要至少 2 个房间（music/ 下至少两个文件夹），当前只有 ' + secret.length + ' 个，后续用例已跳过。');
@@ -101,6 +116,10 @@ async function main() {
   const stateB = await a.state(s => s.users.length >= 2 && s.users.some(u => u.name === '小娟'));
   ok(stateB.users.length >= 2 && stateB.users.some(u => u.name === '小娟'), '在线用户实时同步');
   ok(joinedB.state.currentSongId === joinedA.state.currentSongId, '两人进入时听同一首歌');
+  const liveMenu = await menu();
+  const liveRoom = liveMenu.find(r => r.name === mainName);
+  ok(liveRoom && typeof liveRoom.listeners === 'number' && liveRoom.listeners >= 2,
+     '0924 菜单实时显示房间在线人数', JSON.stringify(liveMenu));
 
   console.log('== 播放控制 ==');
   // 房间里可能有真实听众留下的暂停状态，先把状态推到确定的「播放中」，
@@ -160,6 +179,126 @@ async function main() {
      '消息带发送时间 / 当时的歌曲 / 歌曲内位置', JSON.stringify(cm));
   ok(cm.songTitle === fifth.title, '歌曲语境是当前播放的歌');
 
+  console.log('== 房间内上传本地歌曲（支持多首） ==');
+  const beforeCount = (await menu()).find(r => r.name === mainName).count;
+  const sampleName = fs.readdirSync(path.join(MUSIC, mainName)).find(f => /\.(mp3|wav)$/i.test(f));
+  const sampleBuf = fs.readFileSync(path.join(MUSIC, mainName, sampleName));
+  const upNames = ['自检上传甲.mp3', '自检上传乙.mp3'];
+  const noToken = new FormData();
+  noToken.append('files', new Blob([sampleBuf]), upNames[0]);
+  const noTokenRes = await (await fetch(BASE + '/api/upload', { method: 'POST', body: noToken })).json();
+  ok(!!noTokenRes.error && noTokenRes.error.includes('进入房间'), '未进入房间时不能上传歌曲');
+
+  const fd = new FormData();
+  fd.append('token', joinedA.uploadToken);
+  fd.append('code', mainCode);
+  upNames.forEach(n => fd.append('files', new Blob([sampleBuf]), n));
+  fd.append('files', new Blob(['not audio']), '自检非法文件.txt');
+  a.mark(); b.mark();
+  const upRes = await (await fetch(BASE + '/api/upload', { method: 'POST', body: fd })).json();
+  ok(upRes.ok === true && upRes.added && upRes.added.length === 2,
+     '一次上传多首本地歌曲成功', JSON.stringify(upRes));
+  ok(Object.keys(upRes.skipped || {}).some(n => n.includes('自检非法文件')), '非音频文件被跳过');
+  ok(upNames.every(n => fs.existsSync(path.join(MUSIC, mainName, n))), '歌曲写入了当前房间的文件夹');
+  const songsMsg = await b.next(m => m.type === 'songs', 6000);
+  ok(upNames.every(n => (songsMsg.songs || []).some(s => s.fileName === n)),
+     '房间内其他人无需刷新就收到新歌单');
+  ok((await menu()).find(r => r.name === mainName).count === beforeCount + 2, '房间菜单曲目数同步更新');
+  const newSong = (songsMsg.songs || []).find(s => s.fileName === upNames[0]);
+  const upAudio = await fetch(BASE + '/api/audio/' + newSong.id, { headers: { Range: 'bytes=0-99' } });
+  ok(upAudio.status === 206, '上传的歌曲立即可通过音频流播放');
+
+  // 同名歌曲直接跳过：既不与房间里已有的歌重复，也不在同一次上传里重复
+  const dupFd = new FormData();
+  dupFd.append('token', joinedA.uploadToken);
+  dupFd.append('code', mainCode);
+  dupFd.append('files', new Blob([sampleBuf]), upNames[0]);       // 房间里已有
+  dupFd.append('files', new Blob([sampleBuf]), '自检同名.mp3');
+  dupFd.append('files', new Blob([sampleBuf]), '自检同名.mp3');   // 同批次里重复
+  const dupUp = await (await fetch(BASE + '/api/upload', { method: 'POST', body: dupFd })).json();
+  ok(dupUp.added?.length === 1 && dupUp.added[0] === '自检同名.mp3',
+     '同名歌曲直接跳过，同批次重复的只保留一首', JSON.stringify(dupUp));
+  ok(Object.values(dupUp.skipped || {}).some(w => w.includes('同名')),
+     '被跳过的同名歌曲给出原因', JSON.stringify(dupUp.skipped));
+  ok(!fs.existsSync(path.join(MUSIC, mainName, '自检上传甲_2.mp3')) &&
+     !fs.existsSync(path.join(MUSIC, mainName, '自检同名_2.mp3')),
+     '同名不再生成 _2 等副本');
+  ok((await menu()).find(r => r.name === mainName).count === beforeCount + 3,
+     '同名跳过后曲目数只增加真正的新歌');
+
+  [...upNames, '自检同名.mp3'].forEach(n =>
+      fs.rmSync(path.join(MUSIC, mainName, n), { force: true }));
+  await fetch(BASE + '/api/rescan', { method: 'POST' });
+  ok((await menu()).find(r => r.name === mainName).count === beforeCount, '清理测试歌曲后歌单恢复');
+
+  console.log('== ZIP 压缩包上传（自动解压提取音频） ==');
+  const zipSample = fs.readFileSync(path.join(MUSIC, mainName, sampleName));
+  const zipNames = ['自检压缩包甲.mp3', '自检压缩包乙.mp3', '自检越界.mp3'];
+  const zipUtf8 = makeZip([
+    { name: '自检压缩包甲.mp3', data: zipSample },
+    { name: '子目录/自检压缩包乙.mp3', data: zipSample },
+    { name: '../自检越界.mp3', data: zipSample },          // Zip Slip 尝试，应被拍平到房间文件夹内
+    { name: '说明.txt', data: 'not audio' },
+    { name: '__MACOSX/._自检压缩包甲.mp3', data: zipSample },
+  ]);
+  const postZip = async (buffer, filename, token) => {
+    const fd = new FormData();
+    if (token) fd.append('token', token);
+    fd.append('zip', new Blob([buffer]), filename);
+    return (await fetch(BASE + '/api/upload/zip', { method: 'POST', body: fd })).json();
+  };
+  ok(!!(await postZip(zipUtf8, '自检曲库.zip', null)).error?.includes('进入房间'),
+     '未进入房间时不能上传压缩包');
+  ok((await postZip(Buffer.from('not a zip'), '自检曲库.txt', joinedA.uploadToken)).error?.includes('.zip'),
+     '非 .zip 文件被拒绝');
+
+  const zipBefore = (await menu()).find(r => r.name === mainName).count;
+  a.mark(); b.mark();
+  const zipRes = await postZip(zipUtf8, '自检曲库.zip', joinedA.uploadToken);
+  ok(zipRes.ok === true && zipRes.added.length === 3,
+     '上传 zip 后服务器自动解压出 3 首歌曲', JSON.stringify(zipRes.added));
+  ok(zipRes.entries === 5 && zipRes.archive === '自检曲库.zip', '返回压缩包名与条目数');
+  ok(Object.keys(zipRes.skipped || {}).some(n => n.includes('说明.txt')), '压缩包内非音频文件被跳过');
+  ok(!zipRes.added.some(n => n.includes('._')), 'macOS 元数据不会被当成歌曲');
+  ok(zipNames.every(n => fs.existsSync(path.join(MUSIC, mainName, n))),
+     '内部子目录被拍平写入当前房间的文件夹');
+  ok(!fs.existsSync(path.join(MUSIC, '自检越界.mp3')), 'Zip Slip 路径穿越被阻止');
+  // 会有多次 songs 广播（上一次重扫的回执可能晚到），等到真正包含新歌的那一条
+  const zipSongs = await b.next(m => m.type === 'songs' &&
+      zipNames.every(n => (m.songs || []).some(s => s.fileName === n)), 6000);
+  ok(!!zipSongs, '房间内其他人无需刷新就收到解压出来的新歌');
+  ok((await menu()).find(r => r.name === mainName).count === zipBefore + 3, '菜单曲目数同步更新');
+
+  // Windows 常用 GBK 编码的中文文件名：服务端应自动回退到 GBK 解码
+  const zipGbk = makeZip([
+    { name: Buffer.from('47424bd6d0cec4c7fa2e6d7033', 'hex'), data: zipSample, utf8: false },
+    { name: 'ascii-song.mp3', data: zipSample, utf8: false },
+  ]);
+  const gbkRes = await postZip(zipGbk, '自检GBK.zip', joinedA.uploadToken);
+  ok(gbkRes.ok === true && gbkRes.added.includes('GBK中文曲.mp3'),
+     'GBK 编码的中文文件名被正确识别', JSON.stringify(gbkRes.added));
+
+  const dupRes = await postZip(makeZip([{ name: '自检压缩包甲.mp3', data: zipSample }]),
+      '自检重复.zip', joinedA.uploadToken);
+  ok(dupRes.added?.length === 0 &&
+     Object.values(dupRes.skipped || {}).some(w => w.includes('同名')),
+     'zip 内与房间已有歌曲同名的条目被跳过', JSON.stringify(dupRes));
+  ok(!fs.existsSync(path.join(MUSIC, mainName, '自检压缩包甲_2.mp3')),
+     'zip 同名条目不会生成 _2 副本');
+
+  const flatDupRes = await postZip(makeZip([
+    { name: '甲/自检拍平同名.mp3', data: zipSample },
+    { name: '乙/自检拍平同名.mp3', data: zipSample }
+  ]), '自检拍平同名.zip', joinedA.uploadToken);
+  ok(flatDupRes.added?.length === 1 && flatDupRes.added[0] === '自检拍平同名.mp3',
+     'zip 子目录拍平后同名的歌只写入一首', JSON.stringify(flatDupRes.added));
+
+  ['自检压缩包甲.mp3', '自检压缩包乙.mp3', '自检越界.mp3',
+   'GBK中文曲.mp3', 'ascii-song.mp3', '自检拍平同名.mp3'].forEach(n =>
+      fs.rmSync(path.join(MUSIC, mainName, n), { force: true }));
+  await fetch(BASE + '/api/rescan', { method: 'POST' });
+  ok((await menu()).find(r => r.name === mainName).count === zipBefore, '清理压缩包测试曲后歌单恢复');
+
   console.log('== 音频 Range ==');
   const range = await fetch(BASE + '/api/audio/' + firstSong.id, { headers: { Range: 'bytes=0-1023' } });
   ok(range.status === 206 && range.headers.get('content-range')?.startsWith('bytes 0-1023/'),
@@ -176,6 +315,8 @@ async function main() {
   const menu2 = await menu();
   ok(menu2.some(r => r.code === newCode && r.name === mainName), '房间菜单同步显示新的房间号');
   ok(!menu2.some(r => r.code === mainCode), '旧房间号从菜单消失');
+  ok((await nameOf(newCode)).name === mainName && (await nameOf(mainCode)).exists === false,
+     '主界面房间名提示跟随改号实时更新');
   const old = new Client('OLD'); await old.ready;
   old.join('旧号', mainCode);
   ok((await old.next(m => m.type === 'error')).text.includes('房间号不存在'), '旧房间号已失效');
@@ -224,9 +365,12 @@ async function main() {
   ok(!!appearedA && !!appearedZ && /^\d{4}$/.test(appearedA.code) && /^\d{4}$/.test(appearedZ.code),
      '无需重启，自动扫描发现新文件夹并编号',
      [appearedA && appearedA.code, appearedZ && appearedZ.code].join(' / '));
-  const maxOld = Math.max(...secret.map(r => Number(r.code)));
-  ok(!!appearedA && Number(appearedA.code) > maxOld,
-     '新文件夹得到递增的下一个房间号', appearedA ? appearedA.code : '-');
+  // 号码回收后可复用，所以规则是「未被占用的最小递增号」（跳过 0924），而非大于历史最大号
+  const used = new Set(secret.map(r => Number(r.code)));
+  let expectCode = 1;
+  while (used.has(expectCode) || expectCode === 924) expectCode++;
+  ok(!!appearedA && Number(appearedA.code) === expectCode,
+     '新文件夹得到最小可用的递增房间号', '期望 ' + expectCode + '，实际 ' + (appearedA ? appearedA.code : '-'));
   ok(!!appearedA && !!appearedZ && Number(appearedZ.code) === Number(appearedA.code) + 1,
      '按文件夹名字的递增顺序赋予新房间号',
      appearedA && appearedZ ? `AA=${appearedA.code} / ZZ=${appearedZ.code}` : '-');
@@ -253,6 +397,11 @@ async function main() {
   ok(joinedC.state.positionMs < 3000, '无人期间进度不空转', 'position=' + joinedC.state.positionMs);
   c.send({ type: 'control', action: 'play' });  // 恢复播放，不把暂停状态留给房间里的真实听众
   c.close();
+  await sleep(800);
+  const afterLeave = (await menu()).find(r => r.name === mainName);
+  ok(afterLeave && afterLeave.listeners < liveRoom.listeners,
+     '听众离开后菜单在线人数实时减少',
+     liveRoom.listeners + ' -> ' + (afterLeave && afterLeave.listeners));
 
   console.log('\n结果：' + passed + ' 通过，' + failed + ' 失败');
   process.exit(failed ? 1 : 0);
