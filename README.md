@@ -48,7 +48,7 @@ Windows 可以直接双击 `run.bat`，Linux / macOS 用 `./run.sh`。
 | 记住名称、最近输入的房间号、加入过的房间历史 | 全部只存在当前浏览器的 `localStorage`（`chanyuan-name` / `chanyuan-last-room` / `chanyuan-room-history`）：名称与最近房间号下次自动回填；成功加入后把房间号、房间名、时间写入历史（最多 8 条、按房间号去重、最新在前），可单条删除或清空；改号时历史旧号同步更新 |
 | 一个房间 = 一个歌单 = 一个文件夹 | `music/` 的每个一级子文件夹就是一个房间；文件夹名就是房间名，里面的音频文件就是歌单 |
 | 房间里所有人听同一首歌 | 服务端维护唯一播放状态（当前歌曲 + 播放锚点时间），WebSocket 广播；每个客户端按服务端时间对齐本地 `audio.currentTime`，并用播放速率微调漂移 |
-| 暂停 / 下一首 / 上一首 / 调整顺序 | 每个用户都能操作；播放模式含列表循环、单曲循环、随机播放；「播放队列」标签页里可拖拽或点上下箭头重排、恢复歌单顺序，重排不会打断当前歌曲 |
+| 暂停 / 下一首 / 上一首 / 调整顺序 | 每个用户都能操作；播放模式含列表循环、单曲循环、随机播放。「播放队列」展示服务端已确定的接下来真实会播放的曲目顺序（按当前循环/随机/下一首优先状态计算），不是歌单的副本；队列页可拖拽或点上下箭头调整这些待播曲目的顺序、恢复歌单顺序，重排不打断当前歌曲。随机模式只调整已固定的本轮，下一轮仍完整重新随机 |
 | 搜索歌单里的歌 | 歌单页顶部搜索框按歌名 / 歌手实时过滤（`/` 快捷键聚焦） |
 | 立即顶替播放 / 下一首再播放 | 每首歌一行的「顶替」「下一首」按钮；「下一首」优先级高于随机模式 |
 | 聊天室显示时间 + 当时在播哪首歌 | 每条消息保存发送时间、当时的歌曲名和歌曲内位置（如「《晚风经过》 00:12 时」），聊天流按歌曲语境分段；记录落盘到 `server-data/chat/*.jsonl`，重启不丢 |
@@ -58,7 +58,7 @@ Windows 可以直接双击 `run.bat`，Linux / macOS 用 `./run.sh`。
 | 0924 菜单实时查看房间里的人数 | `/api/rooms` 每个房间返回 `listeners`（服务端房间内的 WebSocket 会话数）；菜单打开期间每 2 秒轮询一次，只更新人数文字、不重建列表 DOM，顶部同时显示在线总人数 |
 | 在房间里上传本地歌曲（可多首） | 进入房间时 WebSocket 下发一次性上传令牌；歌单页「上传歌曲」可多选文件，`POST /api/upload` 校验令牌后写入该房间文件夹，立即重扫并广播 `songs` 消息，全房间歌单同步更新 |
 | 上传 zip 压缩包加快批量上传 | 歌单页「选择 ZIP 压缩包」→ `POST /api/upload/zip`；服务端自动解压并把里面的音频**拍平**提取到当前房间文件夹（UTF-8 / GBK 中文文件名均可识别），跳过非音频与 macOS 元数据，随后同样广播新歌单 |
-| 服务器定时自动扫描文件夹 | 默认每 30 秒扫描一次曲库根目录（可配置），用「文件夹名 + 文件名 + 大小」签名做变化检测，没变化就不重复读文件；新建 / 删除文件夹、增删歌曲都会自动生效，不必重启 |
+| 服务器定时自动扫描文件夹 | 默认每 30 秒扫描一次曲库根目录（可配置），用「文件名 + 大小 + 修改时间」签名做变化检测，没变化就不重复读标签或文件；新建 / 删除文件夹、增删歌曲都会自动生效，不必重启 |
 | 按文件夹名递增自动赋予房间号 | 每次扫描把文件夹名排序，对还没有号码的文件夹依次分配最小可用的递增编号 `0001`、`0002`……（跳过 0924）；号码持久化在 `server-data/room-codes.json`，已有号码一律保留 |
 | 房间号可以由听众修改 | 房间内任何人在顶栏点「改号」即可修改；校验 1~12 位数字、不与其它房间冲突、不是 0924 口令；改完广播给全房间、同步菜单并落盘，重扫不会覆盖听众改过的号 |
 | 本地立即静音 | 播放器上的「静音」按钮（或 `M` 键）纯本地生效：点击立即静音，再点取消并恢复原来的音量；不发任何消息给服务器，不影响同房间的其他人，刷新页面后仍保持 |
@@ -84,14 +84,14 @@ chanyuan/
 ```
 
 - 支持 `mp3 / wav / flac / m4a / aac / ogg / oga / opus / webm / wma`（浏览器实际能播的格式取决于浏览器，推荐 **mp3**）。
-- 文件名支持 `歌手 - 歌名.mp3`，会自动拆出歌手；也支持 `01 歌名.mp3` 这类序号前缀（会被去掉）。
+- 元数据优先，其次按**具体的文件名格式**解析：支持 MP3、FLAC、M4A、OGG 等容器里的标题 / 歌手标签，会清掉标签末尾多余的 ` / `，并修复旧式 GBK 中文标签被误当作 ISO-8859-1 解码的乱码（如 `ÍâÃæµÄÊÀ½ç` → `外面的世界`）；损坏、缺失或无法修复的标签不覆盖可读文件名。无标签时，`A - B` / `A – B` 这种带空格的格式逐首参考同目录标签、已出现的歌手名以及重复出现的一侧来判断 `歌手 - 歌名` 还是 `歌名 - 歌手`，同一目录混用两种约定也不会被一刀切；`Believer-Imagine_Dragons-20671173` 这类无空格、带数字曲库 ID 的格式按 `标题-歌手-ID` 解析，支持多歌手、下划线还空格和括号内的下划线；`Next World-牛奶咖啡-仙羽`、`Cake-Capper-NINEONE#` 这类无空格的紧凑命名同样按标题在前解析，多歌手用 ` / ` 展示；还会保护并去掉 `_14-17-07` 这类播放器缓存时间戳。支持 `歌手《歌名》.mp3`、保留歌名里的 `7 Years` / `11`，以及去掉 `01. 歌名.mp3` 这类真正的序号前缀。没有任何方向线索的带空格文件名默认标题在前；单段文件名无法判断歌手时保持 `本地曲库`，不随意猜测。
 - WAV 和 MP3 时长由服务端读文件头估算，其它格式由浏览器加载后上报；时长用于进度条与自动切歌。
 
 ### 定时自动扫描
 
 服务端每 `chanyuan.scan-interval-ms`（默认 **30000 毫秒 = 30 秒**）自动扫描一次 `music/`：
 
-- 用「文件夹名 + 每个音频文件名与大小」算签名，没有变化就跳过，不会反复读文件；
+- 用「每个音频文件名 + 大小 + 修改时间」算签名；只有新增、删除或替换了文件才重新读取并解析歌曲标签，文件未变时不会反复读标签；
 - 新建文件夹 → 自动建房间、建歌单、分配递增房间号；
 - 删除文件夹 → 房间从菜单移除（里面还有人时先留着，不踢人）、号码回收；
 - 往已有文件夹里增删歌曲 → 自动更新歌单，房间的播放状态与聊天记录保留；
@@ -149,12 +149,15 @@ chanyuan/
         target = state.positionMs + (playing ? (Date.now()+offset - serverTime) : 0)
         audio.src = /api/audio/<songId>   （HTTP Range，206 边下边播）
         audio.currentTime ≈ target，playing ? play() : pause()
-        每 1.5s 校正：偏差 0.13~0.9s 用 playbackRate 微调，>0.9s 直接跳转
+        当前曲 + 接下来两首各用一个 audio 元素，按服务端 upcoming 预加载并复用
+        每 1.5s 校正：开头预留约 1.2s 稳定缓冲；偏差 0.13~0.9s 用 playbackRate 微调，>0.9s 直接跳转
 ```
 
 - 音频**不经过服务端混流**，服务端只下发一份状态，因此占用极低；各端听到的是同一首歌的同一位置。
+- 网页端常驻「当前曲 + 下两首」三个音频槽位，切换时直接接管已预读的下一首，只跳到房间目标位置，不在开头倍速追赶；预加载集合随队列、模式、下一首优先与重排实时更新，不再需要的槽位立即释放。预加载受浏览器缓存策略约束，首次播放或网络慢时仍可能需要等待起播。
 - 歌曲自然结束由客户端 `ended` 上报触发，同时服务端每 400ms 兜底检查一次；SINGLE 模式重播，否则按队列 / 随机 / 指定的「下一首」切歌。
-- `@Scheduled` 推进时先判断 `room.isFrozen() || !room.hasUsers()` 就 `continue`，空房间不推进、不广播、不读音频；冻结时定格进度，进入时从原位置接着听。
+- **仅剩的最后一人意外断联**时，房间不会立刻冻结：默认保留 **60 秒重连宽限期**，按原进度继续播放并允许自然切歌；期间原听众重连会无缝恢复播放并可追到实时进度。主动点「离开房间」仍立即冻结；宽限期到期（或配置为 0）后定格进度、停止推进，之后进入房间的人从定格位置继续。房间数据与聊天记录不会因无人而删除。可用 `chanyuan.empty-grace-ms` 调整，设 `0` 可关闭宽限。
+- `@Scheduled` 只处理有听众、或仍处于断线宽限期内的房间；其它空房不推进、不广播、不读音频。
 
 ---
 
@@ -205,6 +208,7 @@ UnsupportedClassVersionError: org/springframework/boot/loader/launch/JarLauncher
 | `chanyuan.secret-code` | `CHANYUAN_SECRET_CODE` | `0924` | 房间菜单口令 |
 | `chanyuan.chat-history-limit` | — | `200` | 每房间保留的聊天条数 |
 | `chanyuan.scan-interval-ms` | `CHANYUAN_SCAN_INTERVAL_MS` | `30000` | 自动扫描曲库文件夹的间隔（毫秒） |
+| `chanyuan.empty-grace-ms` | `CHANYUAN_EMPTY_GRACE_MS` | `60000` | 最后一人意外断联后房间继续等待重连 / 保持播放的宽限（毫秒）；`0` 为立即冻结，主动离开不受此限制 |
 | `chanyuan.upload-max-file-mb` | `CHANYUAN_UPLOAD_MAX_FILE_MB` | `500` | 单首上传歌曲 / 单个 zip 条目上限（MB） |
 | `chanyuan.upload-max-zip-mb` | `CHANYUAN_UPLOAD_MAX_ZIP_MB` | `10240` | 单个 zip 压缩包上限（MB，默认 10GB） |
 | `chanyuan.upload-max-extract-mb` | `CHANYUAN_UPLOAD_MAX_EXTRACT_MB` | `20480` | 一个包累计解压量上限（MB，默认 20GB），防压缩包炸弹 |
@@ -252,9 +256,11 @@ location / {
 | `GET /api/audio/{songId}` | 音频流，支持 `Range` / `206 Partial Content` / `HEAD` |
 | `WS /ws` | 实时通道：加入、状态广播、控制、聊天、时钟校准、歌单更新广播 |
 
-WebSocket 客户端消息：`join` / `ping` / `control` / `chat` / `reportDuration` / `trackEnded`；
+WebSocket 客户端消息：`join` / `leave` / `ping` / `control` / `chat` / `reportDuration` / `trackEnded`；
 服务端消息：`joined`（含 `uploadToken`）/ `state` / `songs`（歌单更新）/ `pong` / `chat` / `notice` / `error`。
-`control.action` 支持：`play`、`pause`、`toggle`、`next`、`prev`、`seek`、`mode`、`playNow`、`playNext`、`reorder`、`resetOrder`、`setCode`（带 `newCode`，听众修改本房间号）。
+`control.action` 支持：`play`、`pause`、`toggle`、`next`、`prev`、`seek`、`mode`、`playNow`、`playNext`、`reorder`、`reorderUpcoming`（带完整 `queue`，调整接下来真实待播顺序）、`resetOrder`、`setCode`（带 `newCode`，听众修改本房间号）。
+
+`state.upcoming` 是服务端按当前模式、下一首优先与待播重排算出、并会真正兑现的后续顺序。尚未升级的旧服务端不返回 `upcoming`，此时网页端和 Android 端只能基于旧 `queue` 给出明确标注的只读预览，不能调整真实待播队列。
 
 ---
 
@@ -266,7 +272,8 @@ src/main/java/com/chanyuan/
 ├─ config/  AppProperties, WebSocketConfig
 ├─ model/  Song, ChatMessage, Room（播放状态机）
 ├─ service/ MusicLibrary（定时扫描 / 文件夹→房间）, RoomCodeRegistry（递增编号 / 改号 / 持久化）,
-│            AudioProbe（时长探测）, ChatStore（聊天落盘）, RealtimeHub（会话/广播/定时推进/上传令牌）,
+│            AudioProbe（时长探测）, ChatStore（聊天落盘）, SongMetadataResolver（标签与文件名解析）,
+│            RealtimeHub（会话/广播/定时推进/断线宽限/上传令牌）,
 │            UploadService（多文件上传 / zip 解压 / 校验 / 写盘 / 重扫）
 ├─ web/    ApiController（菜单 / 房间名 / 上传 / 重扫）, AudioController（Range 音频流）
 └─ ws/     RoomWebSocketHandler

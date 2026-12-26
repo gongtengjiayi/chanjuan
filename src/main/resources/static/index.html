@@ -164,10 +164,13 @@
         <p id="uploadHint" class="hint"></p>
       </div>
       <div id="queueTools" class="queue-tools hidden">
-        <span>拖动歌曲或用箭头调整播放顺序</span>
+        <span id="queueHint">拖动歌曲或用箭头调整接下来将播放的顺序</span>
         <button id="resetOrderBtn" class="chip-btn">恢复歌单顺序</button>
       </div>
-      <div id="songList" class="song-list"></div>
+      <div class="catalog-body">
+        <div id="songList" class="song-list"></div>
+        <nav id="letters" aria-label="按歌名首字母定位"></nav>
+      </div>
     </section>
 
     <!-- 聊天室 -->

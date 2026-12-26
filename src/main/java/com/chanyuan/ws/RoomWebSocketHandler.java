@@ -41,12 +41,16 @@ public class RoomWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        hub.onClose(session);
+        // 主动退出、正常关闭立即冻结；没有正常关闭帧（掉网/进程被杀等）时给房间宽限
+        int code = status == null ? CloseStatus.NO_STATUS_CODE.getCode() : status.getCode();
+        boolean intentional = code == CloseStatus.NORMAL.getCode()
+                || code == CloseStatus.NO_STATUS_CODE.getCode();
+        hub.onClose(session, intentional);
     }
 
     @Override
     public void handleTransportError(WebSocketSession session, Throwable exception) {
         log.debug("连接异常 {}：{}", session.getId(), exception.getMessage());
-        hub.onClose(session);
+        hub.onClose(session, false);
     }
 }

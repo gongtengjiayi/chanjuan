@@ -38,6 +38,8 @@ public class RealtimeHub {
     private final Set<String> chatLoaded = ConcurrentHashMap.newKeySet();
     /** sessionId -> 上传令牌：只有真正进入房间的会话才能上传歌曲 */
     private final Map<String, String> uploadTokens = new ConcurrentHashMap<>();
+    /** 因意外掉线而暂时无人的房间 -> 宽限截止时间 */
+    private final Map<String, Long> emptyGraceUntil = new ConcurrentHashMap<>();
     private long lastLibraryVersion = -1;
 
     public RealtimeHub(MusicLibrary library, ChatStore chatStore, AppProperties props, ObjectMapper mapper) {
@@ -51,8 +53,9 @@ public class RealtimeHub {
         sessions.put(session.getId(), session);
     }
 
-    public void onClose(WebSocketSession session) {
-        leave(session);
+    /** @param intentional 主动离开或正常关闭；网络异常断联应传 false */
+    public void onClose(WebSocketSession session, boolean intentional) {
+        leave(session, intentional);
         sessions.remove(session.getId());
     }
 
@@ -61,6 +64,7 @@ public class RealtimeHub {
         String type = str(msg.get("type"));
         switch (type) {
             case "ping" -> pong(session, msg);
+            case "leave" -> leave(session, true);
             case "join" -> join(session, msg);
             case "control" -> control(session, msg);
             case "chat" -> chat(session, msg);
@@ -82,14 +86,18 @@ public class RealtimeHub {
             send(session, Map.of("type", "error", "text", "房间号不存在，请确认后重试"));
             return;
         }
-        if (sessionRoom.containsKey(session.getId())) leave(session);
+        if (sessionRoom.containsKey(session.getId())) leave(session, true);
 
         long now = System.currentTimeMillis();
         boolean wasEmpty;
         synchronized (room) {
             wasEmpty = !room.hasUsers();
+            room.endReconnectGrace();
             room.addUser(session.getId(), name);
-            if (wasEmpty) room.unfreeze(now);
+            if (wasEmpty) {
+                emptyGraceUntil.remove(room.getKey());
+                room.unfreeze(now);
+            }
             ensureChat(room);
         }
         // 存稳定的文件夹名，房间号被听众修改后已有会话不受影响
@@ -104,7 +112,7 @@ public class RealtimeHub {
         joined.put("you", Map.of("id", session.getId(), "name", name));
         joined.put("uploadToken", token);
         joined.put("state", room.snapshot(System.currentTimeMillis()));
-        List<Song> songs = room.songsCopy();
+        List<Song> songs = room.catalog();
         List<ChatMessage> history = room.chatCopy();
         joined.put("songs", songs);
         joined.put("chat", history);
@@ -119,7 +127,7 @@ public class RealtimeHub {
         }
     }
 
-    private void leave(WebSocketSession session) {
+    private void leave(WebSocketSession session, boolean intentional) {
         String key = sessionRoom.remove(session.getId());
         String name = sessionName.remove(session.getId());
         uploadTokens.remove(session.getId());
@@ -129,10 +137,31 @@ public class RealtimeHub {
         boolean changed;
         synchronized (room) {
             changed = room.removeUser(session.getId());
-            if (!room.hasUsers()) room.freeze(System.currentTimeMillis());
+            if (!room.hasUsers()) {
+                if (intentional) {
+                    emptyGraceUntil.remove(room.getKey());
+                    room.endReconnectGrace();
+                    room.freeze(System.currentTimeMillis());
+                } else if (room.isFrozen()) {
+                    emptyGraceUntil.remove(room.getKey());
+                } else {
+                    long now = System.currentTimeMillis();
+                    long graceMs = Math.max(0, props.getEmptyGraceMs());
+                    if (graceMs == 0) {
+                        emptyGraceUntil.remove(room.getKey());
+                        room.endReconnectGrace();
+                        room.freeze(now);
+                    } else {
+                        room.beginReconnectGrace();
+                        emptyGraceUntil.put(room.getKey(), now + graceMs);
+                        log.info("房间 {} 最后一位听众意外掉线，保留播放状态等待重连（{} ms）",
+                                key, graceMs);
+                    }
+                }
+            }
         }
         if (changed && room.hasUsers()) broadcastState(room);
-        log.info("{} 离开房间 {}（{} 人）", name, key, room.userCount());
+        log.info("{} {}房间 {}（{} 人）", name, intentional ? "离开" : "断联", key, room.userCount());
     }
 
     // ------------------------------------------------------------ 控制指令
@@ -165,6 +194,7 @@ public class RealtimeHub {
                     else note = "当前正在播放的歌曲不能设为下一首";
                 }
                 case "reorder" -> changed = room.reorder(strList(msg.get("queue")));
+                case "reorderUpcoming" -> changed = room.reorderUpcoming(strList(msg.get("queue")));
                 case "resetOrder" -> changed = room.resetOrder();
                 default -> { return; }
             }
@@ -243,7 +273,7 @@ public class RealtimeHub {
 
     // ------------------------------------------------------------ 定时推进
 
-    /** 只遍历有人的房间；空房间完全不参与，不消耗资源也不会自己播放 */
+    /** 遍历有人的房间，以及最后一人意外掉线后仍在宽限期内的房间 */
     @Scheduled(fixedDelay = 400)
     public void tick() {
         long now = System.currentTimeMillis();
@@ -256,9 +286,21 @@ public class RealtimeHub {
             }
         }
         for (Room room : library.rooms()) {
-            if (room.isFrozen() || !room.hasUsers()) continue;
+            boolean grace = !room.hasUsers() && emptyGraceUntil.containsKey(room.getKey());
+            if (room.isFrozen() || (!room.hasUsers() && !grace)) continue;
             boolean changed;
             synchronized (room) {
+                if (room.isFrozen()) continue;
+                if (!room.hasUsers()) {
+                    Long deadline = emptyGraceUntil.get(room.getKey());
+                    if (deadline == null || now >= deadline) {
+                        emptyGraceUntil.remove(room.getKey());
+                        room.endReconnectGrace();
+                        room.freeze(now);
+                        log.info("房间 {} 空闲宽限到期，已冻结播放进度", room.getKey());
+                        continue;
+                    }
+                }
                 changed = room.tick(now);
             }
             if (changed) broadcastState(room);
@@ -292,7 +334,7 @@ public class RealtimeHub {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("type", "songs");
         out.put("serverTime", System.currentTimeMillis());
-        out.put("songs", room.songsCopy());
+        out.put("songs", room.catalog());
         out.put("state", room.snapshot(System.currentTimeMillis()));
         broadcast(room, out);
     }

@@ -189,7 +189,9 @@ public class MusicLibrary {
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(root.resolve(f))) {
                 for (Path p : ds) {
                     if (Files.isRegularFile(p)) {
-                        files.add(p.getFileName().toString() + ":" + Files.size(p));
+                        // 标签可在不改文件大小的情况下修改，所以把 mtime 也纳入签名。
+                        files.add(p.getFileName().toString() + ":" + Files.size(p) + ":"
+                                + Files.getLastModifiedTime(p).toMillis());
                     }
                 }
             } catch (IOException ignored) {}
@@ -212,24 +214,23 @@ public class MusicLibrary {
             log.warn("无法读取房间文件夹 {}：{}", dir, e.getMessage());
         }
         files.sort(Comparator.comparing(p -> p.getFileName().toString(), String.CASE_INSENSITIVE_ORDER));
+        // 先读整文件夹的标签再统一解析：方向判断需要同目录其他歌曲作为证据。
+        List<SongMetadataResolver.Input> inputs = new ArrayList<>(files.size());
+        for (Path p : files) inputs.add(SongMetadataResolver.read(p));
+        List<SongMetadataResolver.Resolved> metadata = SongMetadataResolver.resolve(inputs);
+
         List<Song> result = new ArrayList<>();
-        for (Path p : files) {
+        for (int i = 0; i < files.size(); i++) {
+            Path p = files.get(i);
             String fileName = p.getFileName().toString();
             String ext = extOf(fileName);
-            String base = fileName.substring(0, fileName.length() - ext.length() - 1);
-            String title = base.replaceFirst("^\\d{1,3}[\\s.\\-_]+", "").trim();
-            String artist = "本地曲库";
-            int sep = title.indexOf(" - ");
-            if (sep > 0 && sep < title.length() - 3) {
-                artist = title.substring(0, sep).trim();
-                title = title.substring(sep + 3).trim();
-            }
             long size;
             try { size = Files.size(p); } catch (IOException e) { size = 0; }
             long duration = AudioProbe.durationMs(p, ext, size);
             // 用稳定的文件夹名生成 id：房间号改变后音频链接依旧有效
             String id = hash(key + "/" + fileName);
-            result.add(new Song(id, title.isEmpty() ? base : title, artist, fileName, ext, size, duration, p));
+            SongMetadataResolver.Resolved m = metadata.get(i);
+            result.add(new Song(id, m.title(), m.artist(), fileName, ext, size, duration, p));
         }
         return result;
     }

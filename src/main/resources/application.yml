@@ -41,6 +41,8 @@ chanyuan:
   chat-history-limit: 200
   # 自动扫描曲库文件夹的间隔（毫秒），新增/删除文件夹或歌曲后会自动生效
   scan-interval-ms: ${CHANYUAN_SCAN_INTERVAL_MS:30000}
+  # 最后一位听众意外掉线后等待重连的宽限（毫秒）；主动离开仍立即冻结
+  empty-grace-ms: ${CHANYUAN_EMPTY_GRACE_MS:60000}
   # 单首上传歌曲 / zip 内单个条目的最大体积（MB）
   upload-max-file-mb: ${CHANYUAN_UPLOAD_MAX_FILE_MB:500}
   # zip 压缩包上传：单个包大小、单个包最多解压出的总数据量、最多条目数

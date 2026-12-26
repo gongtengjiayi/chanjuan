@@ -14,6 +14,8 @@ public class AppProperties {
     private int chatHistoryLimit = 200;
     /** 自动扫描曲库文件夹的间隔（毫秒） */
     private long scanIntervalMs = 30000;
+    /** 最后一位听众意外掉线后，保留房间播放进度等待重连的时间（毫秒） */
+    private long emptyGraceMs = 60000;
     /** 单首上传歌曲 / zip 内单个条目的最大体积（MB），默认 500MB */
     private long uploadMaxFileMb = 500;
     /** 单个 zip 压缩包的最大体积（MB），默认 10240MB = 10GB */
@@ -35,6 +37,8 @@ public class AppProperties {
     public void setChatHistoryLimit(int chatHistoryLimit) { this.chatHistoryLimit = chatHistoryLimit; }
     public long getScanIntervalMs() { return scanIntervalMs; }
     public void setScanIntervalMs(long scanIntervalMs) { this.scanIntervalMs = scanIntervalMs; }
+    public long getEmptyGraceMs() { return emptyGraceMs; }
+    public void setEmptyGraceMs(long emptyGraceMs) { this.emptyGraceMs = emptyGraceMs; }
     public long getUploadMaxFileMb() { return uploadMaxFileMb; }
     public void setUploadMaxFileMb(long uploadMaxFileMb) { this.uploadMaxFileMb = uploadMaxFileMb; }
     public long getUploadMaxZipMb() { return uploadMaxZipMb; }

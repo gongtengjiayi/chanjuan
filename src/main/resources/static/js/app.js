@@ -2,7 +2,11 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const A = $('audio');
+// 当前正在播放/待播放的元素会动态切换；其余槽位提前加载队列里的下两首。
+const AUDIO_SLOTS = 3; // 1 首当前 + 2 首预加载
+let A = $('audio');
+const audioPool = [{ el: A, songId: null, lastUsed: 0 }];
+let audioUseSeq = 0;
 const pad = n => String(n).padStart(2, '0');
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g,
     c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -11,8 +15,8 @@ const S = {
   ws: null, joined: false, leaving: false,
   name: '', code: '', you: '', secret: '0924',
   songs: [], byId: {}, state: null, chat: [],
-  offset: 0, pingSamples: [], stateServerTime: 0, currentSongId: null,
-  listTab: 'songs', query: '', tab: 'player', lastQueueKey: '',
+  offset: 0, pingSamples: [], stateServerTime: 0, currentSongId: null, trackActivatedAt: 0,
+  listTab: 'songs', query: '', tab: 'player', lastListSig: '',
   draggingId: null, seeking: false, gestureBound: false,
   lastChatSong: null, unread: 0,
   volume: 0.8, muted: false,  // 本地音量与静音，只影响当前浏览器
@@ -94,7 +98,8 @@ function handle(m) {
       S.songs.forEach(s => S.byId[s.id] = s);
       S.chat = m.chat || [];
       S.currentSongId = null;
-      A.removeAttribute('src');
+      S.lastListSig = '';
+      resetAudioCache();
       showRoom();
       applyState(m.state, m.serverTime);
       renderChatAll();
@@ -109,7 +114,7 @@ function handle(m) {
       S.songs = m.songs || [];
       S.byId = {};
       S.songs.forEach(s => S.byId[s.id] = s);
-      S.lastQueueKey = '';
+      S.lastListSig = '';
       if (m.state) applyState(m.state, m.serverTime);
       renderSongs();
       if (m.state) $('uploadRoomName').textContent = m.state.name;
@@ -144,9 +149,149 @@ function expectedPosition() {
   return (st.positionMs || 0) + elapsed;
 }
 
+/* 每个槽位都是独立的 audio 元素。下一首被提升为当前元素时无需临时请求/解码，
+   直接跳到房间的目标位置即可；只暂停旧元素而不销毁它，返回/循环时还能命中缓存。 */
+function wireAudio(entry) {
+  const el = entry.el;
+  el.preload = 'auto';
+  el.volume = S.volume;
+  el.muted = S.muted;
+  el.addEventListener('loadedmetadata', () => {
+    if (el !== A) return; // 后台预加载的元数据不属于当前歌曲，不上报、不拖动
+    const d = Math.round(el.duration * 1000);
+    if (isFinite(d) && d > 0 && S.currentSongId) send({ type: 'reportDuration', songId: S.currentSongId, durationMs: d });
+    setCurrentTime(expectedPosition());
+  });
+  el.addEventListener('ended', () => {
+    if (el === A && S.currentSongId) send({ type: 'trackEnded', songId: S.currentSongId });
+  });
+  el.addEventListener('error', () => {
+    if (el === A && el.getAttribute('src')) $('syncHint').textContent = '音频加载失败，请确认服务器上存在该文件';
+  });
+}
+
+function clearAudioEntry(entry) {
+  const el = entry.el;
+  el.pause();
+  el.playbackRate = 1;
+  el.removeAttribute('src');
+  el.load();
+  entry.songId = null;
+}
+
+function resetAudioCache() {
+  audioPool.forEach(clearAudioEntry);
+  A = audioPool[0].el;
+  S.trackActivatedAt = 0;
+}
+
+function acquireAudioEntry() {
+  let entry = audioPool.find(e => !e.songId);
+  if (!entry && audioPool.length < AUDIO_SLOTS) {
+    entry = { el: new Audio(), songId: null, lastUsed: 0 };
+    audioPool.push(entry);
+    wireAudio(entry);
+  }
+  if (!entry) {
+    // 空闲槽用完后淘汰最久未用的一首；即将被替换的旧当前曲通常最旧。
+    entry = audioPool.slice().sort((a, b) => a.lastUsed - b.lastUsed)[0];
+    clearAudioEntry(entry);
+  }
+  return entry;
+}
+
+function loadIntoAudioEntry(entry, songId) {
+  entry.songId = songId;
+  entry.lastUsed = ++audioUseSeq;
+  entry.el.preload = 'auto';
+  entry.el.src = 'api/audio/' + songId;
+  entry.el.load();
+}
+
+function activateSong(songId) {
+  if (!songId) {
+    audioPool.forEach(e => { e.el.pause(); e.el.playbackRate = 1; });
+    return;
+  }
+  let entry = audioPool.find(e => e.songId === songId);
+  audioPool.forEach(e => {
+    if (e === entry) return;
+    e.el.pause();
+    e.el.playbackRate = 1;
+  });
+  if (!entry) {
+    entry = acquireAudioEntry();
+    loadIntoAudioEntry(entry, songId);
+  }
+  entry.lastUsed = ++audioUseSeq;
+  A = entry.el;
+  A.volume = S.volume;
+  A.muted = S.muted;
+  S.trackActivatedAt = Date.now();
+  try { A.currentTime = 0; } catch (e) { /* 元数据就绪后再由 loadedmetadata 定位 */ }
+}
+
+/** 只保留当前曲和队列中最前面的两首，其他槽位立即释放，避免白耗带宽。 */
+function refreshPreloads(st) {
+  if (!st || !st.currentSongId) {
+    audioPool.forEach(e => { if (e.songId) clearAudioEntry(e); });
+    return;
+  }
+  const wanted = [st.currentSongId];
+  for (const id of (st.upcoming || [])) {
+    if (!id || !S.byId[id] || wanted.includes(id)) continue;
+    wanted.push(id);
+    if (wanted.length === AUDIO_SLOTS) break;
+  }
+  for (const id of wanted) {
+    const existing = audioPool.find(e => e.songId === id);
+    if (existing) {
+      // 先“续期”仍然需要的预加载，随后腾槽时 LRU 只会淘汰不再需要的歌。
+      existing.lastUsed = ++audioUseSeq;
+      continue;
+    }
+    loadIntoAudioEntry(acquireAudioEntry(), id);
+  }
+  const keep = new Set(wanted);
+  audioPool.forEach(e => { if (e.songId && !keep.has(e.songId)) clearAudioEntry(e); });
+}
+
+/**
+ * 旧版服务端只返回 queue，没有 upcoming。为避免队列页整页空白，在旧服务端上按
+ * 当前曲/模式推断一份只读预览；新版服务端始终带 upcoming，直接使用其真实计划。
+ */
+function withLegacyUpcoming(st) {
+  if (!st || Array.isArray(st.upcoming)) return st;
+  const q = Array.isArray(st.queue) ? st.queue : [];
+  const upcoming = [];
+  if (q.length) {
+    let ci = q.indexOf(st.currentSongId);
+    if (ci < 0 && Number.isInteger(st.currentIndex) && st.currentIndex >= 0) ci = st.currentIndex;
+    const current = ci >= 0 ? q[ci] : q[0];
+    const override = st.nextSongId && q.includes(st.nextSongId) ? st.nextSongId : null;
+    if (st.mode === 'SINGLE') {
+      upcoming.push(override || current);
+    } else {
+      const seen = [];
+      if (override) { seen.push(override); upcoming.push(override); }
+      const start = override ? q.indexOf(override) : Math.max(0, ci);
+      for (let k = 1; k <= q.length; k++) {
+        const id = q[(start + k) % q.length];
+        if (seen.includes(id)) continue;
+        // 新版在下一首覆盖时预告整轮（包括覆盖前的当前曲）；旧版旧歌单没有可靠随机计划，
+        // 这里用确定性的歌单环形顺序，仅作为只读预览，界面会明确标注。
+        if (!override && id === current) continue;
+        upcoming.push(id);
+        seen.push(id);
+      }
+    }
+  }
+  return Object.assign({}, st, { upcoming, legacyQueue: true });
+}
+
 function applyState(st, serverTime) {
   if (!st) return;
-  const queueChanged = st.queue && st.queue.join(',') !== S.lastQueueKey;
+  st = withLegacyUpcoming(st);
   const oldCode = S.state ? S.state.code : null;
   S.state = st;
   S.code = st.code;   // 房间号可能被听众修改，重连时要用最新的号
@@ -156,20 +301,14 @@ function applyState(st, serverTime) {
 
   if (st.currentSongId !== S.currentSongId) {
     S.currentSongId = st.currentSongId;
-    if (st.currentSongId && S.byId[st.currentSongId]) {
-      A.src = 'api/audio/' + st.currentSongId;
-      A.load();
-    } else {
-      A.removeAttribute('src');
-      A.load();
-    }
+    activateSong(st.currentSongId && S.byId[st.currentSongId] ? st.currentSongId : null);
   }
   updatePlayerUI(st, target);
   setCurrentTime(target);
   if (st.playing) tryPlay(); else { A.pause(); A.playbackRate = 1; }
+  refreshPreloads(st);
   renderUsers(st.users);
-  if (queueChanged || !S.lastQueueKey) { S.lastQueueKey = (st.queue || []).join(','); renderSongs(); }
-  else updateSongHighlights();
+  renderListFromState();
 }
 
 function updatePlayerUI(st, target) {
@@ -231,6 +370,8 @@ function align() {
   if (S.state.playing && !A.paused) {
     const diff = target - A.currentTime * 1000;
     if (Math.abs(diff) > 900) { setCurrentTime(target); A.playbackRate = 1; }
+    // 换歌后的缓冲/起播阶段以及正在 seek 时不加减速，避免开头几秒出现“快放”。
+    else if (A.seeking || A.readyState < 3 || Date.now() - S.trackActivatedAt < 1200) A.playbackRate = 1;
     else if (Math.abs(diff) > 130) A.playbackRate = diff > 0 ? 1.035 : 0.965;
     else A.playbackRate = 1;
   } else {
@@ -254,64 +395,151 @@ function renderUsers(users) {
 }
 
 /* ------------------------------------------------------------ 歌单 / 队列 */
+function listRenderSignature() {
+  const st = S.state || {};
+  return JSON.stringify([
+    S.listTab, S.query,
+    S.listTab === 'queue' ? (st.upcoming || []) : S.songs.map(s => s.id),
+    st.currentSongId || '', st.nextSongId || '', st.mode || ''
+  ]);
+}
+
+function renderListFromState() {
+  if (listRenderSignature() !== S.lastListSig) renderSongs();
+  else updateSongHighlights();
+}
+
+function renderLetters(list, box) {
+  const nav = $('letters');
+  nav.replaceChildren();
+  const groups = new Map();
+  list.forEach(({initial}, i) => {
+    if (initial && !groups.has(initial)) groups.set(initial, i);
+  });
+  nav.style.setProperty('--count', groups.size);
+  for (const [letter, i] of groups) {
+    const button = document.createElement('button');
+    button.textContent = letter;
+    button.onclick = () => {
+      const row = box.children[i];
+      box.scrollTop += row.getBoundingClientRect().top - box.getBoundingClientRect().top;
+      nav.querySelector('.picked')?.classList.remove('picked');
+      button.classList.add('picked');
+    };
+    nav.appendChild(button);
+  }
+  function select(e) {
+    const button = document.elementFromPoint(e.clientX, e.clientY);
+    if (button?.parentNode === nav && !button.classList.contains('picked')) button.click();
+  }
+  nav.onpointerdown = e => {
+    nav.setPointerCapture(e.pointerId);
+    nav.querySelector('.picked')?.classList.remove('picked');
+    select(e);
+  };
+  nav.onpointermove = e => { if (nav.hasPointerCapture(e.pointerId)) select(e); };
+}
+
 function renderSongs() {
   const box = $('songList');
   box.innerHTML = '';
   const q = S.query.trim().toLowerCase();
-  const ids = S.listTab === 'queue'
-      ? ((S.state && S.state.queue) || S.songs.map(s => s.id))
+  const isQueue = S.listTab === 'queue';
+  const st = S.state || {};
+  const ids = isQueue
+      ? (Array.isArray(st.upcoming) ? st.upcoming : [])
       : S.songs.map(s => s.id);
   const list = ids.map(id => S.byId[id]).filter(Boolean)
       .filter(s => !q || (s.title + ' ' + s.artist).toLowerCase().includes(q));
-  $('listCount').textContent = list.length + ' 首';
-  $('queueTools').classList.toggle('hidden', S.listTab !== 'queue');
+  const reorderable = isQueue && !!S.state && !st.legacyQueue && st.mode !== 'SINGLE' && (st.upcoming || []).length > 1;
+  S.lastListSig = listRenderSignature();
+  $('listCount').textContent = isQueue
+      ? (q ? '显示 ' + list.length + ' / 共 ' + ids.length + ' 首待播' : '接下来 ' + list.length + ' 首')
+      : list.length + ' 首';
+  $('queueTools').classList.toggle('hidden', !reorderable);
+  $('queueHint').textContent = isQueue && st.legacyQueue
+      ? '当前服务端版本较旧，这里是待播预览；升级并重启服务端后可查看、调整真实队列'
+      : isQueue && st.mode === 'SHUFFLE'
+      ? '本轮随机顺序已固定，可拖动或用箭头调整接下来的播放顺序'
+      : '拖动歌曲或用箭头调整接下来将播放的顺序';
+  $('searchInput').placeholder = isQueue ? '搜索接下来会播放的歌曲' : '搜索房间歌单中的歌曲';
   document.querySelectorAll('[data-list-tab]').forEach(b => b.classList.toggle('active', b.dataset.listTab === S.listTab));
+  renderLetters(isQueue ? [] : list, box);
   if (!list.length) {
-    box.innerHTML = '<div class="empty-tip">' + (q ? '没有找到匹配的歌曲<br>试试别的关键词' :
-        '这个房间的歌单还是空的<br>把音乐放进对应的文件夹后调用 /api/rescan') + '</div>';
+    const tip = q ? '没有找到匹配的歌曲<br>试试别的关键词'
+        : isQueue ? '接下来没有待播放的歌曲'
+        : '这个房间的歌单还是空的<br>把音乐放进对应的文件夹后调用 /api/rescan';
+    box.innerHTML = '<div class="empty-tip">' + tip + '</div>';
     return;
   }
-  list.forEach((s, i) => box.appendChild(songRow(s, i)));
+  list.forEach((s, i) => box.appendChild(songRow(s, i, reorderable)));
 }
 
-function songRow(s, i) {
+function songRow(s, i, reorderable) {
   const st = S.state;
+  const inQueue = S.listTab === 'queue';
   const cur = st && st.currentSongId === s.id;
   const nextTag = st && st.nextSongId === s.id;
+  const firstUpcoming = inQueue && st && Array.isArray(st.upcoming) && st.upcoming[0] === s.id;
+  const nextBadge = nextTag || firstUpcoming;
   const row = document.createElement('div');
   row.className = 'song-row' + (cur ? ' current' : '');
   row.dataset.id = s.id;
   row.innerHTML =
-    `<div class="song-idx">${cur ? '♪' : (i + 1)}</div>` +
+    `<div class="song-idx">${!inQueue && cur ? '♪' : (i + 1)}</div>` +
     `<div class="song-main"><div class="song-title">${esc(s.title)}</div>` +
-    `<div class="song-sub">${esc(s.artist)}${nextTag ? ' · <b style="color:var(--gold)">下一首</b>' : ''}</div></div>` +
+    `<div class="song-sub">${esc(s.artist)}${cur && inQueue ? ' · <b style="color:var(--gold)">当前播放</b>' : ''}` +
+    `${nextBadge ? ' · <b style="color:var(--gold)">下一首</b>' : ''}</div></div>` +
     `<div class="song-dur">${fmtTime(s.durationMs)}</div>` +
     `<div class="song-ops">` +
-      (S.listTab === 'queue' ? `<button class="move-btn" data-act="up" title="上移">↑</button><button class="move-btn" data-act="down" title="下移">↓</button>` : '') +
+      (reorderable ? `<button class="move-btn" data-act="up" title="上移">↑</button><button class="move-btn" data-act="down" title="下移">↓</button>` : '') +
       `<button class="mini-btn" data-act="playNow" title="立即顶替当前播放">顶替</button>` +
-      `<button class="mini-btn ${nextTag ? 'next-tag' : ''}" data-act="playNext" ${cur ? 'disabled' : ''} title="设为下一首播放">下一首</button>` +
+      `<button class="mini-btn ${nextBadge ? 'next-tag' : ''}" data-act="playNext" ${cur ? 'disabled' : ''} title="设为下一首播放">下一首</button>` +
     `</div>`;
-  if (S.listTab === 'queue') row.draggable = true;
+  if (reorderable) row.draggable = true;
   return row;
 }
 
 function updateSongHighlights() {
   const st = S.state;
   if (!st) return;
+  const inQueue = S.listTab === 'queue';
   document.querySelectorAll('#songList .song-row').forEach((row, i) => {
     const id = row.dataset.id;
-    row.classList.toggle('current', id === st.currentSongId);
+    const cur = id === st.currentSongId;
+    row.classList.toggle('current', cur);
     const idx = row.querySelector('.song-idx');
-    if (idx) idx.textContent = id === st.currentSongId ? '♪' : (i + 1);
+    if (idx) idx.textContent = !inQueue && cur ? '♪' : (i + 1);
     const nextBtn = row.querySelector('[data-act="playNext"]');
     if (nextBtn) {
-      nextBtn.disabled = id === st.currentSongId;
-      nextBtn.classList.toggle('next-tag', id === st.nextSongId);
+      nextBtn.disabled = cur;
+      const firstUpcoming = inQueue && Array.isArray(st.upcoming) && st.upcoming[0] === id;
+      nextBtn.classList.toggle('next-tag', id === st.nextSongId || firstUpcoming);
     }
   });
 }
 
+function upcomingIds() {
+  return S.state && Array.isArray(S.state.upcoming) ? S.state.upcoming.slice() : [];
+}
+
+function visibleSongIds() {
+  return Array.from(document.querySelectorAll('#songList .song-row')).map(r => r.dataset.id);
+}
+
 function moveInQueue(id, dir) {
+  if (S.listTab === 'queue') {
+    const ids = upcomingIds();
+    const visible = visibleSongIds();
+    const vi = visible.indexOf(id);
+    const other = vi >= 0 ? visible[vi + (dir === 'up' ? -1 : 1)] : null;
+    if (!other) return;
+    const i = ids.indexOf(id), j = ids.indexOf(other);
+    if (i < 0 || j < 0) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    sendControl({ action: 'reorderUpcoming', queue: ids });
+    return;
+  }
   const q = ((S.state && S.state.queue) || []).slice();
   const i = q.indexOf(id);
   const j = dir === 'up' ? i - 1 : i + 1;
@@ -320,6 +548,15 @@ function moveInQueue(id, dir) {
   sendControl({ action: 'reorder', queue: q });
 }
 function dropReorder(fromId, toId) {
+  if (S.listTab === 'queue') {
+    const ids = upcomingIds();
+    const i = ids.indexOf(fromId), j = ids.indexOf(toId);
+    if (i < 0 || j < 0 || i === j) return;
+    ids.splice(i, 1);
+    ids.splice(ids.indexOf(toId) + (i < j ? 1 : 0), 0, fromId);
+    sendControl({ action: 'reorderUpcoming', queue: ids });
+    return;
+  }
   const q = ((S.state && S.state.queue) || []).slice();
   const i = q.indexOf(fromId), j = q.indexOf(toId);
   if (i < 0 || j < 0) return;
@@ -616,8 +853,7 @@ function updateRoomNameHint(code) {
    纯前端状态：不发给服务器、不影响房间内其他人、不打断同步播放。
    用 audio.muted 而不是把 volume 归零，因此取消静音时音量条数值不变，直接回到原来的声音。 */
 function applyAudioPrefs(notify) {
-  A.volume = S.volume;
-  A.muted = S.muted;
+  audioPool.forEach(e => { e.el.volume = S.volume; e.el.muted = S.muted; });
   $('volumeBar').value = Math.round(S.volume * 100);
   const btn = $('muteBtn');
   btn.classList.toggle('on', S.muted);
@@ -739,9 +975,12 @@ function bind() {
 
   $('leaveBtn').addEventListener('click', () => {
     S.leaving = true;
+    if (S.ws && S.ws.readyState === WebSocket.OPEN) {
+      S.ws.send(JSON.stringify({ type: 'leave' }));
+    }
     if (S.ws) S.ws.close();
-    A.pause(); A.removeAttribute('src'); A.load();
-    S.joined = false; S.state = null; S.currentSongId = null; S.chat = []; S.lastQueueKey = '';
+    resetAudioCache();
+    S.joined = false; S.state = null; S.currentSongId = null; S.chat = []; S.lastListSig = '';
     S.uploadToken = ''; S.uploading = false;
     $('uploadPanel').classList.add('hidden');
     $('uploadProgress').classList.add('hidden');
@@ -883,15 +1122,7 @@ function bind() {
     else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); toggleMute(); }
   });
 
-  A.addEventListener('loadedmetadata', () => {
-    const d = Math.round(A.duration * 1000);
-    if (isFinite(d) && d > 0 && S.currentSongId) send({ type: 'reportDuration', songId: S.currentSongId, durationMs: d });
-    setCurrentTime(expectedPosition());
-  });
-  A.addEventListener('ended', () => { if (S.currentSongId) send({ type: 'trackEnded', songId: S.currentSongId }); });
-  A.addEventListener('error', () => {
-    if (A.getAttribute('src')) $('syncHint').textContent = '音频加载失败，请确认服务器上存在该文件';
-  });
+  audioPool.forEach(wireAudio);
 
   setInterval(align, 1500);
   setInterval(ping, 20000);
